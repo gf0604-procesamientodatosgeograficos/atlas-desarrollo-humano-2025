@@ -1,0 +1,362 @@
+---
+title: "Atlas de Desarrollo Humano Cantonal de Costa Rica (edición 2025)"
+author: "Manuel Vargas"
+format:
+  dashboard:
+    nav-buttons:
+      - icon: github
+        href: https://github.com/gf0604-procesamientodatosgeograficos/atlas-desarrollo-humano-2025/blob/main/index.qmd
+server: shiny
+lang: es
+---
+
+```{r}
+#| label: carga-paquetes
+#| context: setup
+#| message: false
+#| warning: false
+
+# Carga de paquetes (se ejecuta tanto en la interfaz como en el servidor)
+library(tidyverse)   # manipulación de datos
+library(readxl)      # lectura de archivos Excel
+library(sf)          # datos vectoriales
+library(leaflet)     # mapas interactivos
+library(plotly)      # gráficos interactivos
+library(DT)          # tablas interactivas
+library(scales)      # formateo de números
+library(shiny)       # aplicaciones interactivas
+library(bslib)       # componentes de interfaz (cajas de valor)
+library(bsicons)     # íconos de Bootstrap
+```
+
+```{r}
+#| label: catalogo-indicadores
+#| context: setup
+
+# Catálogo de indicadores del Atlas. Para cada hoja del Excel se define un nombre
+# legible (el que ve la persona usuaria) y un "tipo" que determina cómo se formatea
+# el valor: índice (0–1, 3 decimales), años (1 decimal) o ingreso (colones, entero).
+indicadores <- tribble(
+  ~hoja,                            ~nombre,                                     ~tipo,
+  "IDH",                            "Índice de Desarrollo Humano (IDH)",         "indice",
+  "IEV",                            "Índice de Esperanza de Vida (IEV)",         "indice",
+  "Esperanza de Vida",              "Esperanza de vida (años)",                  "anios",
+  "IC",                             "Índice de Conocimiento (IC)",               "indice",
+  "Índice Años Prom Escolaridad",   "Índice de años promedio de escolaridad",    "indice",
+  "Índice Años Esperados",          "Índice de años esperados de escolaridad",   "indice",
+  "IBM",                            "Índice de Bienestar Material (IBM)",        "indice",
+  "Ingreso promedio estimado",      "Ingreso promedio estimado (colones)",       "ingreso"
+)
+
+# Da formato a un valor numérico según el tipo de indicador (vectorizada sobre x).
+formatear_valor <- function(x, tipo) {
+  if (tipo == "indice")  return(number(x, accuracy = 0.001))
+  if (tipo == "anios")   return(number(x, accuracy = 0.1))
+  if (tipo == "ingreso") return(comma(x, accuracy = 1, prefix = "₡"))
+  as.character(x)
+}
+```
+
+```{r}
+#| label: carga-datos
+#| context: data
+#| message: false
+#| warning: false
+
+# Capa de cantones SIN SIMPLIFICAR (polígonos, EPSG:4326). Aporta el nombre del
+# cantón, la provincia y el código para la unión con los indicadores.
+cantones <- st_read("datos/cantones.gpkg", quiet = TRUE) |>
+  dplyr::select(`CÓDIGO_CANTÓN`, `CANTÓN`, PROVINCIA)
+
+# Versión SIMPLIFICADA, solo para dibujar el mapa. La tolerancia se expresa en
+# metros, por lo que se proyecta a CRTM05 (EPSG:5367) antes de simplificar y se
+# regresa a WGS84 (EPSG:4326) para leaflet.
+cantones_simplificados <-
+  cantones |>
+  st_transform(5367) |>
+  st_simplify(dTolerance = 150, preserveTopology = TRUE) |>
+  st_transform(4326)
+
+# Indicadores del Atlas: se lee cada hoja del Excel y se "alarga" el cuadro (un
+# registro por cantón, año e indicador). El código del cantón son los 3 primeros
+# caracteres de la columna "Cantón" (p. ej. "101: San José" -> 101).
+ruta_idh <- "datos/indice-desarrollo-humano-2025.xlsx"
+
+leer_indicador <- function(hoja, nombre) {
+  read_excel(ruta_idh, sheet = hoja) |>
+    mutate(`CÓDIGO_CANTÓN` = as.integer(substr(`Cantón`, 1, 3))) |>
+    pivot_longer(
+      cols      = `2010`:`2023`,
+      names_to  = "anio",
+      values_to = "valor"
+    ) |>
+    mutate(anio = as.integer(anio), indicador = nombre) |>
+    dplyr::select(`CÓDIGO_CANTÓN`, indicador, anio, valor)
+}
+
+idh_largo <-
+  map2(indicadores$hoja, indicadores$nombre, leer_indicador) |>
+  bind_rows() |>
+  # Agregar provincia y nombre del cantón (atributos de la capa de cantones)
+  left_join(st_drop_geometry(cantones), by = "CÓDIGO_CANTÓN")
+```
+
+# {.sidebar}
+
+```{r}
+#| label: filtro-indicador
+
+# Lista de selección de indicador
+selectInput(
+  inputId  = "indicador",
+  label    = "Indicador",
+  choices  = indicadores$nombre,
+  selected = "Índice de Desarrollo Humano (IDH)"
+)
+```
+
+```{r}
+#| label: filtro-provincia
+
+# Lista de selección de provincia (con la opción "Todas")
+selectInput(
+  inputId  = "provincia",
+  label    = "Provincia",
+  choices  = c("Todas", sort(unique(cantones$PROVINCIA))),
+  selected = "Todas"
+)
+```
+
+```{r}
+#| label: filtro-anio
+
+# Deslizador de selección de año (por defecto, el año más reciente)
+sliderInput(
+  inputId = "anio",
+  label   = "Año",
+  min     = min(idh_largo$anio),
+  max     = max(idh_largo$anio),
+  value   = max(idh_largo$anio),
+  step    = 1,
+  sep     = ""
+)
+```
+
+# Desarrollo humano cantonal
+
+## Row {height="20%"}
+
+```{r}
+#| label: salida-valuebox-promedio
+
+# Caja de valor del promedio del indicador en la selección
+uiOutput(outputId = "vb_promedio")
+```
+
+```{r}
+#| label: salida-valuebox-mayor
+
+# Caja de valor del cantón con el mayor valor
+uiOutput(outputId = "vb_mayor")
+```
+
+```{r}
+#| label: salida-valuebox-menor
+
+# Caja de valor del cantón con el menor valor
+uiOutput(outputId = "vb_menor")
+```
+
+## Row {.tabset}
+
+### Mapa
+
+```{r}
+#| label: salida-mapa
+
+# Control de salida del mapa
+leafletOutput(outputId = "mapa")
+```
+
+### Gráfico
+
+```{r}
+#| label: salida-grafico
+
+# Control de salida del gráfico
+plotlyOutput(outputId = "grafico")
+```
+
+### Tabla
+
+```{r}
+#| label: salida-tabla
+
+# Control de salida de la tabla
+dataTableOutput(outputId = "tabla")
+```
+
+```{r}
+#| label: servidor
+#| context: server
+
+# Tipo del indicador seleccionado (para dar formato a los valores)
+tipo_indicador <- reactive({
+  indicadores |> filter(nombre == input$indicador) |> pull(tipo)
+})
+
+# Datos filtrados por indicador, año y provincia. Se calcula una sola vez y lo
+# comparten todas las salidas (cajas de valor, mapa, gráfico y tabla).
+datos_filtrados <- reactive({
+  resultado <-
+    idh_largo |>
+    filter(indicador == input$indicador, anio == input$anio)
+
+  # Filtro por provincia
+  if (input$provincia != "Todas") {
+    resultado <- resultado |> filter(PROVINCIA == input$provincia)
+  }
+
+  resultado
+})
+
+# CAJAS DE VALOR REACTIVAS
+
+# Promedio del indicador en la selección actual
+output$vb_promedio <- renderUI({
+  d <- datos_filtrados()
+  value_box(
+    title    = paste0("Promedio · ", input$indicador),
+    value    = formatear_valor(mean(d$valor, na.rm = TRUE), tipo_indicador()),
+    showcase = bs_icon("bar-chart-line"),
+    theme    = "primary"
+  )
+})
+
+# Cantón con el mayor valor de la selección actual
+output$vb_mayor <- renderUI({
+  d <- datos_filtrados() |> slice_max(valor, n = 1, with_ties = FALSE)
+  value_box(
+    title    = paste0("Mayor valor (", formatear_valor(d$valor, tipo_indicador()), ")"),
+    value    = d$`CANTÓN`,
+    showcase = bs_icon("arrow-up-circle"),
+    theme    = "success"
+  )
+})
+
+# Cantón con el menor valor de la selección actual
+output$vb_menor <- renderUI({
+  d <- datos_filtrados() |> slice_min(valor, n = 1, with_ties = FALSE)
+  value_box(
+    title    = paste0("Menor valor (", formatear_valor(d$valor, tipo_indicador()), ")"),
+    value    = d$`CANTÓN`,
+    showcase = bs_icon("arrow-down-circle"),
+    theme    = "warning"
+  )
+})
+
+# MAPA (coropleta de cantones)
+output$mapa <- renderLeaflet({
+  # Valores de TODO el país para el indicador y el año actuales. La escala de
+  # color se calcula sobre ellos (no sobre el subconjunto filtrado por provincia),
+  # de modo que los colores son comparables al cambiar de provincia.
+  valores_pais <-
+    idh_largo |>
+    filter(indicador == input$indicador, anio == input$anio)
+
+  # Geometría simplificada + valor del indicador de la selección actual
+  mapa_sf <-
+    cantones_simplificados |>
+    inner_join(
+      datos_filtrados() |> dplyr::select(`CÓDIGO_CANTÓN`, valor),
+      by = "CÓDIGO_CANTÓN"
+    )
+
+  # Paleta de 5 clases por cortes naturales sobre los valores del país
+  paleta <- colorBin("Blues", domain = valores_pais$valor, bins = 5)
+
+  leaflet() |>
+    setView(lng = -84.2, lat = 9.9, zoom = 7) |>
+    addProviderTiles(providers$CartoDB.Positron, group = "CartoDB Positron") |>
+    addProviderTiles(providers$OpenStreetMap,    group = "OpenStreetMap") |>
+    addPolygons(
+      data        = mapa_sf,
+      fillColor   = ~paleta(valor),
+      fillOpacity = 0.8,
+      color       = "black",
+      weight      = 0.8,
+      label       = ~`CANTÓN`,
+      popup       = ~paste0(
+        "<b>", `CANTÓN`, "</b><br/>",
+        input$indicador, ": ", formatear_valor(valor, tipo_indicador())
+      ),
+      group       = "Cantones"
+    ) |>
+    addLegend(
+      pal      = paleta,
+      values   = valores_pais$valor,
+      title    = "Valor",
+      na.label = "Sin datos",
+      position = "bottomright"
+    ) |>
+    addLayersControl(
+      baseGroups = c("CartoDB Positron", "OpenStreetMap"),
+      options    = layersControlOptions(collapsed = FALSE)
+    ) |>
+    addScaleBar(position = "bottomleft")
+})
+
+# GRÁFICO de barras de los 15 cantones con mayor valor en la selección
+output$grafico <- renderPlotly({
+  d <- datos_filtrados() |> slice_max(valor, n = 15, with_ties = FALSE)
+
+  grafico_ggplot2 <-
+    d |>
+    ggplot(aes(x = valor, y = reorder(`CANTÓN`, valor))) +
+    geom_col(
+      fill = "#4292c6",
+      aes(text = paste0(
+        "Cantón: ", `CANTÓN`, "\n",
+        input$indicador, ": ", formatear_valor(valor, tipo_indicador())
+      ))
+    ) +
+    xlab(input$indicador) +
+    ylab("Cantón") +
+    theme_minimal()
+
+  ggplotly(grafico_ggplot2, tooltip = "text") |>
+    config(locale = "es")
+})
+
+# TABLA de cantones ordenada de mayor a menor valor
+output$tabla <- renderDataTable({
+  tipo <- tipo_indicador()
+
+  d <-
+    datos_filtrados() |>
+    arrange(desc(valor)) |>
+    dplyr::select(PROVINCIA, `CANTÓN`, anio, valor)
+
+  tabla <-
+    datatable(
+      d,
+      rownames = FALSE,
+      colnames = c("Provincia", "Cantón", "Año", input$indicador),
+      options = list(
+        pageLength = 10,
+        language = list(url = '//cdn.datatables.net/plug-ins/1.10.11/i18n/Spanish.json')
+      )
+    )
+
+  # Formato de la columna de valor según el tipo de indicador
+  if (tipo == "ingreso") {
+    tabla <- tabla |> formatCurrency("valor", currency = "₡", digits = 0, mark = ",")
+  } else if (tipo == "anios") {
+    tabla <- tabla |> formatRound("valor", digits = 1)
+  } else {
+    tabla <- tabla |> formatRound("valor", digits = 3)
+  }
+
+  tabla
+})
+```
